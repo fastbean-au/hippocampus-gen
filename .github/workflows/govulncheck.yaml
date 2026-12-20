@@ -1,0 +1,108 @@
+name: govulncheck
+
+# Scans the Go module against the Go vulnerability database each day and uploads the reachable
+# findings to code scanning, so they raise alerts in the Security tab.
+#
+# Nothing else here would. Dependabot reads only the GitHub Advisory Database and never treats the Go
+# toolchain as a dependency, so a standard-library advisory never reaches it, and CodeQL does not
+# look at dependencies at all. Five standard-library advisories published on 2026-12-08
+# (GO-2026-7037 and others) were caught only by the service repository's push-time govulncheck job,
+# a week later; this repository had no scan of any kind. The service repository runs the same
+# workflow (there through scripts/govulncheck.sh, over its six modules).
+#
+# Only level "error" results are kept - a vulnerable function the call graph reaches. "warning" (an
+# imported package) and "note" (a required module) would bury it. A finding fails the run too, so the
+# failure notice arrives alongside the alert. A scan that could not complete uploads nothing: an
+# empty report would close every open alert.
+on:
+  schedule:
+    - cron: "30 20 * * *" # 06:30 AEST, after the Go vulnerability database's daily publication
+  push:
+    branches: [main]
+    paths:
+      - "**/go.mod"
+      - "**/go.sum"
+      - .github/workflows/govulncheck.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: govulncheck
+  cancel-in-progress: true
+
+env:
+  MODULE: "."
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ env.MODULE }}/go.mod
+          cache-dependency-path: ${{ env.MODULE }}/go.sum
+
+      # Pinned with the service repository: v1.11.0 cannot load packages under Go 1.27 ("generic
+      # method requires go1.27 or later") and so fails every scan.
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
+
+      # With -format sarif govulncheck exits 0 whatever it finds, so non-zero is a failed scan.
+      # status: 0 clean, 1 a reachable finding, 2 a scan that did not complete.
+      - name: Scan
+        id: scan
+        run: |
+          status=0
+          (cd "$MODULE" && govulncheck -format sarif ./...) >raw.sarif || status=2
+
+          if [ "$status" -eq 0 ] && ! jq -e '.runs[0].tool.driver.name == "govulncheck"' raw.sarif >/dev/null 2>&1; then
+            echo "::error::govulncheck produced no SARIF report"
+            status=2
+          fi
+
+          if [ "$status" -eq 0 ]; then
+            jq --arg module "$MODULE" '
+              .runs |= map(
+                .tool.driver.rules |= map(.properties.tags = ((.properties.tags // []) + ["security"]))
+                | .results |= map(
+                  select(.level == "error")
+                  | .locations |= map(
+                    .physicalLocation.artifactLocation.uri |=
+                      (if $module == "." then . else "\($module)/\(.)" end)
+                  )
+                )
+              )
+            ' raw.sarif >govulncheck.sarif
+
+            jq -r '.runs[].results[] | "::error::\(.ruleId): \(.message.text) https://pkg.go.dev/vuln/\(.ruleId)"' govulncheck.sarif
+
+            if [ "$(jq '[.runs[].results[]] | length' govulncheck.sarif)" -gt 0 ]; then
+              status=1
+            fi
+          fi
+
+          echo "status=${status}" >>"$GITHUB_OUTPUT"
+
+      - name: Upload to code scanning
+        if: steps.scan.outputs.status == '0' || steps.scan.outputs.status == '1'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: govulncheck.sarif
+          category: govulncheck
+
+      - name: Fail on a finding or a failed scan
+        if: steps.scan.outputs.status != '0'
+        run: |
+          echo "::error::govulncheck exited ${{ steps.scan.outputs.status }} for ${MODULE}"
+
+          exit 1
